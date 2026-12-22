@@ -44,6 +44,10 @@ use mac_address::MacAddress;
 use model::bmc_suppression::BmcSuppressionSubsystem;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
+use model::machine::lifecycle_health::{
+    EndpointResetTimestamps, LifecycleDisruption, LifecycleDisruptionInput,
+    evaluate_lifecycle_disruption, needs_previous_state_for_grace,
+};
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine_interface::InterfaceType;
 use model::rack_type::RackProfileConfig;
@@ -816,13 +820,17 @@ impl SiteExplorer {
     ///
     /// * `metrics`                   - A metrics collector for accumulating and later emitting metrics.
     /// * `expected_endpoint_index`  - Expected entities matched with explored endpoints.
+    /// * `suppressions`             - Active BMC suppressions for this iteration, including start timestamps.
     /// * `explored_managed_hosts`   - The host/DPU associations identified this iteration.
     async fn audit_exploration_results<'a>(
         &self,
         metrics: &mut SiteExplorationMetrics,
         expected_endpoint_index: &ExploredEndpointIndex,
+        suppressions: &SiteExplorerSuppressions,
         explored_managed_hosts: impl Iterator<Item = &'a ExploredManagedHost>,
     ) -> SiteExplorerResult<()> {
+        const BMC_EXPLORATION_FAILURE_PROBE_ID: &str = "BmcExplorationFailure";
+
         let audit_load_start = Instant::now();
 
         // Grab them all because we care about everything,
@@ -843,6 +851,9 @@ impl SiteExplorer {
             &bmc_endpoint_addresses,
         )
         .await?;
+        let lifecycle_disruptions = self
+            .evaluate_lifecycle_disruptions_for_endpoints(&explored_endpoints, suppressions)
+            .await?;
         metrics.record_phase_latency("audit_state_load", audit_state_load_start.elapsed());
         let machine_audit_states: HashMap<IpAddr, db::machine::SiteExplorerMachineAuditState> =
             machine_audit_states
@@ -865,6 +876,13 @@ impl SiteExplorer {
             }
 
             let machine_audit_state = machine_audit_states.get(&ep.address);
+            let previous_report =
+                machine_audit_state.and_then(|state| state.site_explorer_health_report.as_ref());
+            let lifecycle_disruption = lifecycle_disruptions
+                .get(&ep.address)
+                .copied()
+                .unwrap_or(LifecycleDisruption::None);
+            let target = ep.address.to_string();
             let mut new_health_report: health_report::HealthReport =
                 health_report::HealthReport::empty(
                     health_report::HealthReport::SITE_EXPLORER_SOURCE.to_string(),
@@ -878,36 +896,68 @@ impl SiteExplorer {
                 // endpoint information available. There might even be an ingested
                 // Machine that corresponds to that endpoint.
 
-                let transient_timeout = match e {
-                    EndpointExplorationError::ConnectionTimeout {
-                        consecutive_count, ..
-                    } => {
-                        *consecutive_count
-                            < self.config.exploration_timeouts_before_prevent_allocations
-                    }
-                    _ => false,
-                };
+                let suppress_transient_error = e.is_transient_lifecycle_error()
+                    && lifecycle_disruption.should_suppress_alert(
+                        previous_report,
+                        BMC_EXPLORATION_FAILURE_PROBE_ID,
+                        &target,
+                    );
 
-                // Keep the failing address as the target, even for aliases of the same BMC.
-                new_health_report
-                    .alerts
-                    .push(health_report::HealthProbeAlert {
-                        id: "BmcExplorationFailure".parse().unwrap(),
-                        target: Some(ep.address.to_string()),
-                        in_alert_since: None,
-                        message: format!("Endpoint exploration failed: {e}"),
-                        tenant_message: None,
-                        classifications: if transient_timeout {
-                            vec![]
-                        } else {
-                            vec![health_report::HealthAlertClassification::prevent_allocations()]
-                        },
-                    });
+                if suppress_transient_error {
+                    tracing::debug!(
+                        bmc_ip = %ep.address,
+                        disruption_started_at = ?lifecycle_disruption.started_at(),
+                        error = %e,
+                        "Suppressing transient BmcExplorationFailure during machine lifecycle operation"
+                    );
+                } else {
+                    let transient_timeout = match e {
+                        EndpointExplorationError::ConnectionTimeout {
+                            consecutive_count, ..
+                        } => {
+                            *consecutive_count
+                                < self.config.exploration_timeouts_before_prevent_allocations
+                        }
+                        _ => false,
+                    };
+
+                    // Keep the failing address as the target, even for aliases of the same BMC.
+                    new_health_report
+                        .alerts
+                        .push(health_report::HealthProbeAlert {
+                            id: BMC_EXPLORATION_FAILURE_PROBE_ID.parse().unwrap(),
+                            target: Some(target.clone()),
+                            in_alert_since: None,
+                            message: format!("Endpoint exploration failed: {e}"),
+                            tenant_message: None,
+                            classifications: if transient_timeout {
+                                vec![]
+                            } else {
+                                vec![
+                                    health_report::HealthAlertClassification::prevent_allocations(),
+                                ]
+                            },
+                        });
+                }
             }
 
-            new_health_report
-                .alerts
-                .extend(ep.report.power_state_alert(ep.address));
+            if let Some(power_alert) = ep.report.power_state_alert(ep.address) {
+                let suppress_powered_off = lifecycle_disruption.should_suppress_alert(
+                    previous_report,
+                    power_alert.id.as_str(),
+                    &target,
+                );
+                if suppress_powered_off {
+                    tracing::debug!(
+                        bmc_ip = %ep.address,
+                        disruption_started_at = ?lifecycle_disruption.started_at(),
+                        probe_id = %power_alert.id,
+                        "Suppressing transient power-state alert during machine lifecycle operation"
+                    );
+                } else {
+                    new_health_report.alerts.push(power_alert);
+                }
+            }
 
             let expected_machine = expected_endpoint_index.matched_expected_machine(&ep.address);
 
@@ -1344,6 +1394,7 @@ impl SiteExplorer {
         self.audit_exploration_results(
             metrics,
             &expected_endpoint_index,
+            &suppressions,
             identified_hosts.iter().map(|host| &host.explored_host),
         )
         .await?;
@@ -1734,15 +1785,21 @@ impl SiteExplorer {
         } else {
             db::dpf_bmc_rotation::detached_macs(&self.database_connection, &rotation_macs).await?
         };
-        let suppressed_bmc_macs = suppressions
-            .iter()
-            .filter(|suppression| {
-                suppression.source
-                    != model::bmc_suppression::BmcSuppressionSource::BmcCredentialRotation
-                    || !recovering.contains(&suppression.bmc_mac_address)
-            })
-            .map(|suppression| suppression.bmc_mac_address)
-            .collect();
+        let mut suppressed_since: HashMap<MacAddress, chrono::DateTime<Utc>> = HashMap::new();
+        let mut suppressed_bmc_macs: HashSet<MacAddress> = HashSet::new();
+        for suppression in &suppressions {
+            if suppression.source
+                == model::bmc_suppression::BmcSuppressionSource::BmcCredentialRotation
+                && recovering.contains(&suppression.bmc_mac_address)
+            {
+                continue;
+            }
+            suppressed_bmc_macs.insert(suppression.bmc_mac_address);
+            suppressed_since
+                .entry(suppression.bmc_mac_address)
+                .and_modify(|ts| *ts = (*ts).min(suppression.requested_at))
+                .or_insert(suppression.requested_at);
+        }
 
         let dpf_provisioning_bmc_macs = suppressions
             .iter()
@@ -1796,7 +1853,92 @@ impl SiteExplorer {
         Ok(SiteExplorerSuppressions::new(
             suppressed_bmc_macs,
             dpf_provisioning_bmc_macs,
+            suppressed_since,
         ))
+    }
+
+    /// Lazily loads lifecycle state only for BMC endpoints that currently have
+    /// a suppressible transient error or power-state alert, returning the
+    /// resolved [`LifecycleDisruption`] per BMC IP. Performs zero DB queries
+    /// when all endpoints are healthy.
+    async fn evaluate_lifecycle_disruptions_for_endpoints<'a>(
+        &self,
+        endpoints: impl IntoIterator<Item = &'a ExploredEndpoint>,
+        suppressions: &SiteExplorerSuppressions,
+    ) -> SiteExplorerResult<HashMap<IpAddr, LifecycleDisruption>> {
+        let failing_endpoints: HashMap<IpAddr, &ExploredEndpoint> = endpoints
+            .into_iter()
+            .filter(|ep| {
+                ep.report.endpoint_type == EndpointType::Bmc && endpoint_has_suppressible_signal(ep)
+            })
+            .map(|ep| (ep.address, ep))
+            .collect();
+
+        if failing_endpoints.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let ips: Vec<IpAddr> = failing_endpoints.keys().copied().collect();
+        let lifecycle_states = db::machine::find_machine_lifecycle_health_states_by_bmc_ips(
+            &self.database_connection,
+            &ips,
+        )
+        .await?;
+        let now = Utc::now();
+        let recovery_grace_period =
+            chrono::Duration::from_std(self.config.lifecycle_recovery_grace_period)
+                .unwrap_or_else(|_| chrono::Duration::zero());
+
+        let history_machine_ids: Vec<_> = lifecycle_states
+            .iter()
+            .filter(|state| {
+                needs_previous_state_for_grace(
+                    &state.controller_state,
+                    state.controller_state_version,
+                    recovery_grace_period,
+                    now,
+                )
+            })
+            .map(|state| state.machine_id)
+            .collect();
+        let previous_states = if history_machine_ids.is_empty() {
+            HashMap::new()
+        } else {
+            db::machine::find_previous_controller_states_by_machine_ids(
+                &self.database_connection,
+                &history_machine_ids,
+            )
+            .await?
+        };
+
+        Ok(lifecycle_states
+            .iter()
+            .filter_map(|state| {
+                let ep = failing_endpoints.get(&state.bmc_ip)?;
+                let previous_state = previous_states
+                    .get(&state.machine_id)
+                    .map(|prev| (&prev.state, prev.state_version));
+                let disruption = evaluate_lifecycle_disruption(&LifecycleDisruptionInput {
+                    machine_id: &state.machine_id,
+                    controller_state: &state.controller_state,
+                    controller_state_version: state.controller_state_version,
+                    previous_state,
+                    last_reboot_requested: state.last_reboot_requested.as_ref(),
+                    last_reboot_time: state.last_reboot_time,
+                    hardware_dispatch: state.hardware_dispatch.as_ref(),
+                    bmc_suppressed_since: suppressions.suppressed_since(state.bmc_mac_address),
+                    endpoint_reset_timestamps: EndpointResetTimestamps {
+                        last_redfish_bmc_reset: ep.last_redfish_bmc_reset,
+                        last_ipmitool_bmc_reset: ep.last_ipmitool_bmc_reset,
+                        last_redfish_reboot: ep.last_redfish_reboot,
+                        last_redfish_powercycle: ep.last_redfish_powercycle,
+                    },
+                    recovery_grace_period,
+                    now,
+                });
+                disruption.started_at().map(|_| (state.bmc_ip, disruption))
+            })
+            .collect())
     }
 
     fn prepare_exploration_plan<'a>(
@@ -3127,6 +3269,14 @@ fn merge_host_expectations(
         (Unexpected, _) | (_, Unexpected) => Unexpected,
         (NotApplicable, NotApplicable) => NotApplicable,
     }
+}
+
+fn endpoint_has_suppressible_signal(ep: &ExploredEndpoint) -> bool {
+    ep.report
+        .last_exploration_error
+        .as_ref()
+        .is_some_and(EndpointExplorationError::is_transient_lifecycle_error)
+        || ep.report.power_state_alert(ep.address).is_some()
 }
 
 fn site_explorer_health_report_needs_update(

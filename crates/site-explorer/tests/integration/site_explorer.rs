@@ -3834,6 +3834,8 @@ async fn test_site_explorer_audit_exploration_results(
         admin_fnn_enabled: false,
         explorations_per_run: 7,
         exploration_timeouts_before_prevent_allocations: 1,
+        lifecycle_recovery_grace_period:
+            SiteExplorerConfig::default_lifecycle_recovery_grace_period(),
         concurrent_explorations: 1,
         run_interval: std::time::Duration::from_secs(1),
         create_machines: Arc::new(true.into()),

@@ -24,10 +24,17 @@ use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer
 use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
 use carbide_test_harness::prelude::*;
 use carbide_uuid::machine::MachineId;
+use chrono::{DateTime, Utc};
 use db::TransactionVending as _;
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::machine::machine_search_config::MachineSearchConfig;
-use model::site_explorer::{EndpointExplorationError, EndpointType};
+use model::machine::{
+    MachineLastRebootRequested, MachineLastRebootRequestedMode, MachineMaintenanceOperation,
+    ManagedHostState,
+};
+use model::site_explorer::{
+    EndpointExplorationError, EndpointExplorationReport, EndpointType, PowerState,
+};
 use rpc::forge::forge_server::Forge;
 use tonic::Request;
 
@@ -673,6 +680,272 @@ async fn test_orphan_managed_host_alert_emitted(
             "the restored host still reports an orphan with alias {alias:?}: {alerts:#?}"
         );
     }
+
+    Ok(())
+}
+
+async fn build_health_test_host(
+    pool: &PgPool,
+) -> (TestHarness, TestSiteExplorer, MachineId, IpAddr) {
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_resource_pools(ResourcePoolBuilder::default().build())
+        .build()
+        .await;
+    let domain = test_harness.test_domain().await;
+    let network_controller = test_harness.network_controller();
+    let underlay_segment = network_controller.create_underlay_segment(&domain).await;
+    network_controller.create_admin_segment(&domain).await;
+    let explorer = test_site_explorer(&test_harness, health_site_explorer_config());
+    let (created_host, build_data) = test_harness
+        .managed_host_builder(&explorer, underlay_segment)
+        .with_dpu_network_status_reported()
+        .build()
+        .await;
+    (
+        test_harness,
+        explorer,
+        created_host.host.id.into(),
+        build_data.host_bmc_ip(),
+    )
+}
+
+async fn set_host_lifecycle_state(
+    pool: &PgPool,
+    host_id: MachineId,
+    previous_state: Option<(ManagedHostState, DateTime<Utc>)>,
+    state: ManagedHostState,
+    state_entered_at: DateTime<Utc>,
+    last_reboot_requested: Option<MachineLastRebootRequested>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some((prev_state, prev_entered_at)) = previous_state {
+        let prev_version = format!("V1-T{}", prev_entered_at.timestamp_micros());
+        sqlx::query(
+            "INSERT INTO machine_state_history (object_id, state, state_version)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(host_id.to_string())
+        .bind(sqlx::types::Json(prev_state))
+        .bind(prev_version)
+        .execute(pool)
+        .await?;
+    }
+    let state_version = format!("V1-T{}", state_entered_at.timestamp_micros());
+    sqlx::query(
+        "UPDATE machines
+         SET controller_state = $1,
+             controller_state_version = $2,
+             last_reboot_requested = $3,
+             last_reboot_time = NULL
+         WHERE id = $4",
+    )
+    .bind(sqlx::types::Json(state))
+    .bind(state_version)
+    .bind(last_reboot_requested.map(sqlx::types::Json))
+    .bind(host_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn clear_explorer_report(
+    pool: &PgPool,
+    host_id: MachineId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let empty = health_report::HealthReport::empty(
+        health_report::HealthReport::SITE_EXPLORER_SOURCE.to_string(),
+    );
+    let mut txn = pool.txn_begin().await?;
+    db::machine::update_site_explorer_health_report(txn.as_pgconn(), &host_id, &empty).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Site Explorer wires persisted machine lifecycle state and reboot timestamps into
+/// health-report evaluation, suppressing expected transient alerts while resuming on
+/// non-transient errors, expired grace periods, or stuck states past SLA.
+#[sqlx_test]
+async fn test_lifecycle_disruption_controls_health_alert_suppression(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    struct Case {
+        scenario: &'static str,
+        previous_state: Option<(ManagedHostState, DateTime<Utc>)>,
+        state: ManagedHostState,
+        state_entered_at: DateTime<Utc>,
+        last_reboot_requested: Option<MachineLastRebootRequested>,
+        probe_result: Result<EndpointExplorationReport, EndpointExplorationError>,
+        expected_alert: Option<&'static str>,
+    }
+
+    let (_harness, explorer, host_id, host_bmc_ip) = build_health_test_host(&pool).await;
+    let mut powered_off_report = db::explored_endpoints::find_report_by_ip(&pool, host_bmc_ip)
+        .await?
+        .expect("host BMC should have an initial healthy report");
+    powered_off_report.systems[0].power_state = PowerState::Off;
+
+    let now = Utc::now();
+    let maintenance = ManagedHostState::Maintenance {
+        operation: MachineMaintenanceOperation::Reboot,
+        request: None,
+    };
+    let reboot_at = |time| MachineLastRebootRequested {
+        time,
+        mode: MachineLastRebootRequestedMode::Reboot,
+        restart_verified: None,
+        verification_attempts: None,
+    };
+
+    let cases = [
+        Case {
+            scenario: "active Maintenance::Reboot suppresses transient Unreachable",
+            previous_state: None,
+            state: maintenance.clone(),
+            state_entered_at: now,
+            last_reboot_requested: None,
+            probe_result: Err(EndpointExplorationError::Unreachable {
+                details: Some("bmc rebooting".into()),
+            }),
+            expected_alert: None,
+        },
+        Case {
+            scenario: "active Maintenance::Reboot suppresses PoweredOff",
+            previous_state: None,
+            state: maintenance.clone(),
+            state_entered_at: now,
+            last_reboot_requested: None,
+            probe_result: Ok(powered_off_report.clone()),
+            expected_alert: None,
+        },
+        Case {
+            scenario: "active Maintenance::Reboot does not suppress non-transient Unauthorized",
+            previous_state: None,
+            state: maintenance.clone(),
+            state_entered_at: now,
+            last_reboot_requested: None,
+            probe_result: Err(EndpointExplorationError::Unauthorized {
+                details: "bad credentials".into(),
+                response_body: None,
+                response_code: Some(401),
+            }),
+            expected_alert: Some("BmcExplorationFailure"),
+        },
+        Case {
+            scenario: "single-tick Maintenance::Reboot returning to Ready suppresses via machine_state_history grace",
+            previous_state: Some((maintenance.clone(), now - chrono::Duration::minutes(2))),
+            state: ManagedHostState::Ready,
+            state_entered_at: now - chrono::Duration::minutes(1),
+            last_reboot_requested: None,
+            probe_result: Err(EndpointExplorationError::Unreachable {
+                details: Some("post-maintenance reboot".into()),
+            }),
+            expected_alert: None,
+        },
+        Case {
+            scenario: "recent reboot grace period suppresses transient ConnectionRefused",
+            previous_state: None,
+            state: ManagedHostState::Ready,
+            state_entered_at: now - chrono::Duration::minutes(10),
+            last_reboot_requested: Some(reboot_at(now - chrono::Duration::minutes(1))),
+            probe_result: Err(EndpointExplorationError::ConnectionRefused {
+                details: "still restarting".into(),
+            }),
+            expected_alert: None,
+        },
+        Case {
+            scenario: "expired reboot grace period resumes BmcExplorationFailure",
+            previous_state: None,
+            state: ManagedHostState::Ready,
+            state_entered_at: now - chrono::Duration::minutes(10),
+            last_reboot_requested: Some(reboot_at(now - chrono::Duration::minutes(10))),
+            probe_result: Err(EndpointExplorationError::ConnectionRefused {
+                details: "still restarting".into(),
+            }),
+            expected_alert: Some("BmcExplorationFailure"),
+        },
+        Case {
+            scenario: "stuck Maintenance past SLA resumes PoweredOff",
+            previous_state: None,
+            state: maintenance,
+            state_entered_at: now - chrono::Duration::hours(2),
+            last_reboot_requested: None,
+            probe_result: Ok(powered_off_report),
+            expected_alert: Some("PoweredOff"),
+        },
+    ];
+
+    for case in cases {
+        clear_explorer_report(&pool, host_id).await?;
+        set_host_lifecycle_state(
+            &pool,
+            host_id,
+            case.previous_state,
+            case.state,
+            case.state_entered_at,
+            case.last_reboot_requested,
+        )
+        .await?;
+        explorer.insert_endpoint_result(host_bmc_ip, case.probe_result);
+        explorer.run_single_iteration().await?;
+
+        let report = stored_explorer_report(&pool, host_id).await?;
+        let actual_alerts: Vec<&str> = report
+            .as_ref()
+            .map(|r| r.alerts.iter().map(|a| a.id.as_str()).collect())
+            .unwrap_or_default();
+        let expected_alerts: Vec<&str> = case.expected_alert.into_iter().collect();
+        assert_eq!(actual_alerts, expected_alerts, "{}", case.scenario);
+    }
+
+    Ok(())
+}
+
+/// An alert already active before a lifecycle operation starts (`in_alert_since < started_at`)
+/// must remain persisted with its original timestamp across the lifecycle transition.
+#[sqlx_test]
+async fn test_lifecycle_operation_preserves_preexisting_health_alert(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (_harness, explorer, host_id, host_bmc_ip) = build_health_test_host(&pool).await;
+
+    explorer.insert_endpoint_result(
+        host_bmc_ip,
+        Err(EndpointExplorationError::ConnectionRefused {
+            details: "bmc unreachable before maintenance".into(),
+        }),
+    );
+    explorer.run_single_iteration().await?;
+
+    let earlier = Utc::now() - chrono::Duration::minutes(3);
+    let mut preexisting = stored_explorer_report(&pool, host_id)
+        .await?
+        .expect("baseline failure must persist a health report");
+    assert_eq!(preexisting.alerts.len(), 1);
+    preexisting.alerts[0].in_alert_since = Some(earlier);
+    let mut txn = pool.txn_begin().await?;
+    db::machine::update_site_explorer_health_report(txn.as_pgconn(), &host_id, &preexisting)
+        .await?;
+    txn.commit().await?;
+
+    set_host_lifecycle_state(
+        &pool,
+        host_id,
+        None,
+        ManagedHostState::Maintenance {
+            operation: MachineMaintenanceOperation::Reboot,
+            request: None,
+        },
+        Utc::now(),
+        None,
+    )
+    .await?;
+    explorer.run_single_iteration().await?;
+
+    let preserved = stored_explorer_report(&pool, host_id)
+        .await?
+        .expect("pre-existing alert must be preserved across a new lifecycle operation");
+    assert_eq!(preserved.alerts.len(), 1);
+    assert_eq!(preserved.alerts[0].id.as_str(), "BmcExplorationFailure");
+    assert_eq!(preserved.alerts[0].in_alert_since, Some(earlier));
 
     Ok(())
 }

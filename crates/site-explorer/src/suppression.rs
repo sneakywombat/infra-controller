@@ -16,10 +16,11 @@
  */
 //! Provisioning suppression shared by periodic scans and manual report refreshes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use carbide_instrument::{Event, Instrumentation, LabelValue};
+use chrono::{DateTime, Utc};
 use mac_address::MacAddress;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use sqlx::PgConnection;
@@ -30,21 +31,28 @@ use crate::EndpointExplorationServiceError;
 pub(super) struct SiteExplorerSuppressions {
     suppressed_bmc_macs: HashSet<MacAddress>,
     dpf_provisioning_bmc_macs: HashSet<MacAddress>,
+    suppressed_since: HashMap<MacAddress, DateTime<Utc>>,
 }
 
 impl SiteExplorerSuppressions {
     pub(super) fn new(
         suppressed_bmc_macs: HashSet<MacAddress>,
         dpf_provisioning_bmc_macs: HashSet<MacAddress>,
+        suppressed_since: HashMap<MacAddress, DateTime<Utc>>,
     ) -> Self {
         Self {
             suppressed_bmc_macs,
             dpf_provisioning_bmc_macs,
+            suppressed_since,
         }
     }
 
     pub(super) fn suppressed_bmc_macs(&self) -> &HashSet<MacAddress> {
         &self.suppressed_bmc_macs
+    }
+
+    pub(super) fn suppressed_since(&self, bmc_mac_address: MacAddress) -> Option<DateTime<Utc>> {
+        self.suppressed_since.get(&bmc_mac_address).copied()
     }
 
     /// Records why a candidate is skipped when suppression blocks its periodic probe.

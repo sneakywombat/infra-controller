@@ -48,6 +48,7 @@ use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::expected_machine::ExpectedMachineData;
 use model::extension_service::ExtensionServiceType;
 use model::firmware_baseline::FirmwareBaselineScope;
+use model::hardware_dispatch::HardwareDispatch;
 use model::hardware_info::{
     MachineInventory, MachineNvLinkInfo, mnnvl_gpu_name_sql_like_conditions,
 };
@@ -880,6 +881,154 @@ pub async fn find_site_explorer_machine_audit_states_by_bmc_ips(
             bmc_ip: row.bmc_ip,
             machine_id: row.machine_id,
             site_explorer_health_report: row.site_explorer_health_report.map(|report| report.0),
+        })
+        .collect())
+}
+
+/// Machine lifecycle fields loaded lazily for failing or powered-off BMC
+/// endpoints to determine whether transient Site Explorer alerts should be
+/// suppressed during an active lifecycle operation or recovery grace period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineLifecycleHealthState {
+    /// BMC IP address matched from `machine_interface_addresses`.
+    pub bmc_ip: IpAddr,
+    /// BMC MAC address matched from `machine_interfaces`.
+    pub bmc_mac_address: MacAddress,
+    /// Machine ID owning the BMC interface.
+    pub machine_id: MachineId,
+    /// Current persisted `ManagedHostState` of the machine.
+    pub controller_state: ManagedHostState,
+    /// Version (including entry timestamp) of `controller_state`.
+    pub controller_state_version: ConfigVersion,
+    /// Most recent reboot/power request recorded by the machine controller.
+    pub last_reboot_requested: Option<MachineLastRebootRequested>,
+    /// Timestamp when the machine most recently reported completing a reboot.
+    pub last_reboot_time: Option<DateTime<Utc>>,
+    /// Active or recently settled hardware dispatch metadata, if any.
+    pub hardware_dispatch: Option<HardwareDispatch>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct MachineLifecycleHealthStateRow {
+    bmc_ip: IpAddr,
+    bmc_mac_address: MacAddress,
+    machine_id: MachineId,
+    controller_state: sqlx::types::Json<ManagedHostState>,
+    controller_state_version: ConfigVersion,
+    last_reboot_requested: Option<sqlx::types::Json<MachineLastRebootRequested>>,
+    last_reboot_time: Option<DateTime<Utc>>,
+    hardware_dispatch: Option<sqlx::types::Json<HardwareDispatch>>,
+}
+
+/// Loads lifecycle state and reboot metadata for the machines owning `bmc_ips`.
+///
+/// Intended to be called lazily only for BMC endpoints that currently have a
+/// suppressible failure or powered-off report.
+pub async fn find_machine_lifecycle_health_states_by_bmc_ips(
+    txn: impl DbReader<'_>,
+    bmc_ips: &[IpAddr],
+) -> Result<Vec<MachineLifecycleHealthState>, DatabaseError> {
+    if bmc_ips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let query = r#"
+        SELECT
+            mia.address AS bmc_ip,
+            mi.mac_address AS bmc_mac_address,
+            mi.machine_id,
+            m.controller_state,
+            m.controller_state_version,
+            m.last_reboot_requested,
+            m.last_reboot_time,
+            m.hardware_dispatch
+        FROM machine_interfaces mi
+        JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
+        JOIN machines m ON m.id = mi.machine_id
+        WHERE mi.interface_type = 'Bmc'
+            AND mi.machine_id IS NOT NULL
+            AND mia.address = ANY($1::inet[])
+    "#;
+    let bmc_ip_networks: Vec<ipnetwork::IpNetwork> =
+        bmc_ips.iter().map(|bmc_ip| (*bmc_ip).into()).collect();
+    let rows: Vec<MachineLifecycleHealthStateRow> = sqlx::query_as(query)
+        .bind(bmc_ip_networks)
+        .fetch_all(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| MachineLifecycleHealthState {
+            bmc_ip: row.bmc_ip,
+            bmc_mac_address: row.bmc_mac_address,
+            machine_id: row.machine_id,
+            controller_state: row.controller_state.0,
+            controller_state_version: row.controller_state_version,
+            last_reboot_requested: row.last_reboot_requested.map(|r| r.0),
+            last_reboot_time: row.last_reboot_time,
+            hardware_dispatch: row.hardware_dispatch.map(|d| d.0),
+        })
+        .collect())
+}
+
+/// Immediately preceding controller state loaded from `machine_state_history`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousMachineControllerState {
+    /// Persisted `ManagedHostState` before the current state transition.
+    pub state: ManagedHostState,
+    /// Version (including entry timestamp) of `state`.
+    pub state_version: ConfigVersion,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct PreviousMachineControllerStateRow {
+    machine_id: MachineId,
+    state: sqlx::types::Json<ManagedHostState>,
+    state_version: ConfigVersion,
+}
+
+/// Loads the immediately preceding controller state from `machine_state_history`
+/// for each machine in `machine_ids`.
+///
+/// Called lazily only for failing endpoints that recently entered a steady state
+/// (such as `Ready` after a single-tick `Maintenance::Reboot` or `RotatingBmc`).
+pub async fn find_previous_controller_states_by_machine_ids(
+    txn: impl DbReader<'_>,
+    machine_ids: &[MachineId],
+) -> Result<HashMap<MachineId, PreviousMachineControllerState>, DatabaseError> {
+    if machine_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let query = r#"
+        SELECT DISTINCT ON (h.object_id)
+            h.object_id AS machine_id,
+            h.state,
+            h.state_version
+        FROM machine_state_history h
+        JOIN machines m ON m.id = h.object_id
+        WHERE h.object_id = ANY($1::text[])
+            AND h.state_version <> m.controller_state_version
+        ORDER BY h.object_id, h.id DESC
+    "#;
+    let id_strings: Vec<String> = machine_ids.iter().map(ToString::to_string).collect();
+    let rows: Vec<PreviousMachineControllerStateRow> = sqlx::query_as(query)
+        .bind(id_strings)
+        .fetch_all(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.machine_id,
+                PreviousMachineControllerState {
+                    state: row.state.0,
+                    state_version: row.state_version,
+                },
+            )
         })
         .collect())
 }

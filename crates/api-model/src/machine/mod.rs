@@ -87,6 +87,7 @@ pub mod dpf_bmc_rotation;
 pub mod health_override;
 pub mod infiniband;
 pub mod json;
+pub mod lifecycle_health;
 pub mod machine_id;
 pub mod machine_search_config;
 pub mod network;
@@ -3755,6 +3756,24 @@ pub fn state_sla(
     aggregate_health: &health_report::HealthReport,
     sla_config: &slas::MachineSlaConfig,
 ) -> StateSla {
+    state_sla_at(
+        machine_id,
+        state,
+        state_version,
+        aggregate_health,
+        sla_config,
+        chrono::Utc::now(),
+    )
+}
+
+pub(crate) fn state_sla_at(
+    machine_id: &MachineId,
+    state: &ManagedHostState,
+    state_version: &ConfigVersion,
+    aggregate_health: &health_report::HealthReport,
+    sla_config: &slas::MachineSlaConfig,
+    now: DateTime<Utc>,
+) -> StateSla {
     let exclude = health_report::HealthAlertClassification::exclude_from_state_machine_sla();
     if aggregate_health
         .alerts
@@ -3769,7 +3788,7 @@ pub fn state_sla(
         return StateSla::no_sla();
     }
 
-    let time_in_state = chrono::Utc::now()
+    let time_in_state = now
         .signed_duration_since(state_version.timestamp())
         .to_std()
         .unwrap_or(std::time::Duration::from_secs(60 * 60 * 24));
@@ -3816,7 +3835,7 @@ pub fn state_sla(
             MachineState::Init => StateSla::no_sla(),
             MachineState::CheckingNicFirmware { preparation } => {
                 // A new inventory report or wait diagnostic still belongs to the original check.
-                let age = Utc::now()
+                let age = now
                     .signed_duration_since(preparation.requested_at)
                     .to_std()
                     .unwrap_or_default();

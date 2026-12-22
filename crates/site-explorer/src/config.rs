@@ -97,6 +97,19 @@ pub struct SiteExplorerConfig {
     )]
     pub exploration_timeouts_before_prevent_allocations: u32,
 
+    /// Recovery grace period after a machine lifecycle disruption (reboot,
+    /// power cycle, BMC reset, firmware upgrade) during which expected
+    /// transient BMC exploration failures and powered-off alerts are
+    /// suppressed. Set to `0s` to disable post-operation grace suppression.
+    /// Must be at most `1h`. Configuration loading rejects other values.
+    /// Read at startup. A change needs a restart.
+    #[serde(
+        default = "SiteExplorerConfig::default_lifecycle_recovery_grace_period",
+        deserialize_with = "SiteExplorerConfig::deserialize_lifecycle_recovery_grace_period",
+        serialize_with = "as_std_duration"
+    )]
+    pub lifecycle_recovery_grace_period: std::time::Duration,
+
     /// When false, SiteExplorer skips creating ManagedHost state machines; the
     /// DPU agent (scout) must self-register via the DiscoverMachine gRPC endpoint
     /// with create_machine=true. BMC preingestion is independent of this setting.
@@ -316,6 +329,7 @@ impl Default for SiteExplorerConfig {
             explorations_per_run: Self::default_explorations_per_run(),
             exploration_timeouts_before_prevent_allocations:
                 Self::default_exploration_timeouts_before_prevent_allocations(),
+            lifecycle_recovery_grace_period: Self::default_lifecycle_recovery_grace_period(),
             create_machines: Self::default_create_machines(),
             machines_created_per_run: Self::default_machines_created_per_run(),
             machine_creation_concurrency: Self::default_machine_creation_concurrency(),
@@ -355,6 +369,7 @@ impl PartialEq for SiteExplorerConfig {
             concurrent_explorations,
             explorations_per_run,
             exploration_timeouts_before_prevent_allocations,
+            lifecycle_recovery_grace_period,
             create_machines,
             machines_created_per_run,
             machine_creation_concurrency,
@@ -387,6 +402,7 @@ impl PartialEq for SiteExplorerConfig {
             && *explorations_per_run == other.explorations_per_run
             && *exploration_timeouts_before_prevent_allocations
                 == other.exploration_timeouts_before_prevent_allocations
+            && *lifecycle_recovery_grace_period == other.lifecycle_recovery_grace_period
             && create_machines.load(AtomicOrdering::Relaxed)
                 == other.create_machines.load(AtomicOrdering::Relaxed)
             && *machines_created_per_run == other.machines_created_per_run
@@ -422,6 +438,25 @@ impl PartialEq for SiteExplorerConfig {
 }
 
 impl SiteExplorerConfig {
+    // Hard maximum of `lifecycle_recovery_grace_period`.
+    const MAX_LIFECYCLE_RECOVERY_GRACE_PERIOD: std::time::Duration =
+        std::time::Duration::from_secs(60 * 60);
+
+    fn deserialize_lifecycle_recovery_grace_period<'de, D>(
+        deserializer: D,
+    ) -> Result<std::time::Duration, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let grace: std::time::Duration = deserialize_duration(deserializer)?;
+        if grace > Self::MAX_LIFECYCLE_RECOVERY_GRACE_PERIOD {
+            return Err(serde::de::Error::custom(
+                "site_explorer.lifecycle_recovery_grace_period must be at most 1h",
+            ));
+        }
+        Ok(grace)
+    }
+
     // Hard minimum of `machine_creation_timeout`.
     const MIN_MACHINE_CREATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -474,6 +509,12 @@ impl SiteExplorerConfig {
 
     pub const fn default_exploration_timeouts_before_prevent_allocations() -> u32 {
         3
+    }
+
+    /// Default post-operation recovery grace period for lifecycle-aware health
+    /// evaluation (`5m`).
+    pub const fn default_lifecycle_recovery_grace_period() -> std::time::Duration {
+        std::time::Duration::from_secs(5 * 60)
     }
 
     /// Machines created per completed exploration cycle. Caps ingestion rate
@@ -585,6 +626,28 @@ mod tests {
             }
             "a timeout must stay within the hard maximum" {
                 "86401s" => Fails,
+            }
+        );
+    }
+
+    /// The range configuration loading enforces for lifecycle recovery grace.
+    #[test]
+    fn lifecycle_recovery_grace_period_is_bounded_at_loading() {
+        scenarios!(
+            run = |grace: &str| {
+                let config_json = format!(r#"{{"lifecycle_recovery_grace_period":"{grace}"}}"#);
+                serde_json::from_str::<SiteExplorerConfig>(&config_json)
+                    .map(|config| config.lifecycle_recovery_grace_period)
+                    .map_err(drop)
+            };
+            "zero disables post-operation grace" {
+                "0s" => Yields(std::time::Duration::ZERO),
+            }
+            "a grace period up to the hard maximum is accepted" {
+                "1h" => Yields(SiteExplorerConfig::MAX_LIFECYCLE_RECOVERY_GRACE_PERIOD),
+            }
+            "a grace period above the hard maximum is rejected" {
+                "3601s" => Fails,
             }
         );
     }

@@ -2015,6 +2015,8 @@ async fn create_test_env_with_overrides_inner(
             concurrent_explorations: 100,
             explorations_per_run: 100,
             exploration_timeouts_before_prevent_allocations: 1,
+            lifecycle_recovery_grace_period:
+                SiteExplorerConfig::default_lifecycle_recovery_grace_period(),
             create_machines: Arc::new(true.into()),
             machines_created_per_run: 1,
             machine_creation_concurrency: SiteExplorerConfig::default_machine_creation_concurrency(

@@ -1813,6 +1813,36 @@ impl EndpointExplorationError {
         )
     }
 
+    /// Whether this exploration error is an expected transient failure during a
+    /// machine lifecycle operation (e.g. BMC restart, power cycle, firmware
+    /// flash, or credential rotation) rather than a persistent configuration,
+    /// credential, or vendor error that should always surface immediately.
+    pub fn is_transient_lifecycle_error(&self) -> bool {
+        match self {
+            EndpointExplorationError::ConnectionTimeout { .. }
+            | EndpointExplorationError::ConnectionRefused { .. }
+            | EndpointExplorationError::Unreachable { .. }
+            | EndpointExplorationError::IntermittentUnauthorized { .. }
+            | EndpointExplorationError::MissingVendor { observed: None } => true,
+            EndpointExplorationError::RedfishError {
+                response_code: Some(500..=599),
+                ..
+            } => true,
+            EndpointExplorationError::RedfishError { .. }
+            | EndpointExplorationError::MissingVendor { observed: Some(_) }
+            | EndpointExplorationError::UnsupportedVendor { .. }
+            | EndpointExplorationError::Unauthorized { .. }
+            | EndpointExplorationError::MissingCredentials { .. }
+            | EndpointExplorationError::SecretsEngineError { .. }
+            | EndpointExplorationError::SetCredentials { .. }
+            | EndpointExplorationError::MissingRedfish { .. }
+            | EndpointExplorationError::AvoidLockout
+            | EndpointExplorationError::Other { .. }
+            | EndpointExplorationError::VikingFWInventoryForbiddenError { .. }
+            | EndpointExplorationError::InvalidDpuRedfishBiosResponse { .. } => false,
+        }
+    }
+
     pub fn is_redfish(&self) -> bool {
         matches!(self, EndpointExplorationError::RedfishError { .. })
             || matches!(
@@ -5900,5 +5930,54 @@ mod tests {
             serial_number: serial_number.map(str::to_string),
             sku: None,
         }
+    }
+
+    #[test]
+    fn transient_lifecycle_errors_distinguish_transient_from_persistent_failures() {
+        value_scenarios!(
+            run = |err: EndpointExplorationError| err.is_transient_lifecycle_error();
+            "transient errors suppressed during lifecycle disruptions" {
+                EndpointExplorationError::ConnectionTimeout {
+                    details: "timed out".into(),
+                    consecutive_count: 1,
+                } => true,
+                EndpointExplorationError::ConnectionRefused { details: "refused".into() } => true,
+                EndpointExplorationError::Unreachable { details: None } => true,
+                EndpointExplorationError::IntermittentUnauthorized {
+                    details: "401".into(),
+                    response_body: None,
+                    response_code: Some(401),
+                    consecutive_count: 1,
+                } => true,
+                EndpointExplorationError::MissingVendor { observed: None } => true,
+                EndpointExplorationError::RedfishError {
+                    details: "503".into(),
+                    response_body: None,
+                    response_code: Some(503),
+                } => true,
+            }
+            "persistent or client errors always surface" {
+                EndpointExplorationError::RedfishError {
+                    details: "json deserialize error".into(),
+                    response_body: None,
+                    response_code: None,
+                } => false,
+                EndpointExplorationError::RedfishError {
+                    details: "400".into(),
+                    response_body: None,
+                    response_code: Some(400),
+                } => false,
+                EndpointExplorationError::MissingVendor {
+                    observed: Some("UnknownCo".into()),
+                } => false,
+                EndpointExplorationError::Unauthorized {
+                    details: "401".into(),
+                    response_body: None,
+                    response_code: Some(401),
+                } => false,
+                EndpointExplorationError::AvoidLockout => false,
+                EndpointExplorationError::UnsupportedVendor { vendor: "Acme".into() } => false,
+            }
+        );
     }
 }
